@@ -1,0 +1,371 @@
+# AutoCure — From-Scratch Build Plan
+
+## 1. Product goal
+
+Build one web product with two connected capabilities:
+
+1. **API Test Studio**: accepts a Swagger/OpenAPI URL or JSON file, uses an LLM to generate API tests, converts them into a Postman collection, runs them with Newman, and displays results.
+2. **AI Repository Healing Agent**: accepts a GitHub URL and optional PAT, clones the repository, finds bugs from tests and code review, proposes and validates fixes, then optionally pushes a new branch and creates a pull request.
+
+The product creates a reviewable proposed fix. It must never directly change a repository's default branch.
+
+## 2. Final architecture
+
+Use a single JavaScript/TypeScript backend. Do not build a separate Python service.
+
+```text
+React + Vite frontend
+        |
+        v
+Node.js + TypeScript + Express API
+        |
+        +-- LLM provider: OpenRouter or Gemini
+        +-- GitHub REST API + local git commands
+        +-- Docker sandbox for repository tests
+        +-- Newman for API tests
+        +-- database/Redis/file storage for jobs and results
+```
+
+Use TypeScript for the backend. It makes validation, job results, and agent state safer to maintain.
+
+## 3. Project structure
+
+```text
+autocure/
+  frontend/                         React + Vite + TypeScript
+    src/
+      pages/                        Home, Testing, Healing, Docs
+      components/                   forms, tables, logs, result cards
+      services/                     API calls
+      hooks/                        polling/live-job hooks
+
+  backend/                          Node.js + Express + TypeScript
+    src/
+      server.ts                     server startup
+      app.ts                        Express middleware/application
+      config/                       environment validation
+      routes/                       HTTP routes
+      controllers/                  request handlers
+      schemas/                      Zod request/result schemas
+      services/
+        llm.service.ts              OpenRouter/Gemini wrapper
+        github.service.ts           PAT validation and PR creation
+        git.service.ts              clone, branch, commit, push
+        docker.service.ts           sandbox commands
+        newman.service.ts           Postman execution
+        swagger.service.ts          OpenAPI parsing
+        storage.service.ts          jobs/results persistence
+      agents/
+        orchestrator.agent.ts       full healing lifecycle
+        repo-analyzer.agent.ts      language/test detection
+        test-runner.agent.ts        repo test execution
+        classifier.agent.ts         test failure classification
+        bug-hunter.agent.ts         static LLM review
+        fix-generator.agent.ts      fix generation/application
+        ci-monitor.agent.ts         retries and stop rules
+      jobs/                         background workers and progress
+      types/                        shared TypeScript types
+      utils/                        logging, redaction, safe file helpers
+      tests/                        unit/integration/E2E tests
+
+  docker-compose.yml                optional full-stack startup
+  start-all.bat                     Windows launcher
+  start.sh                          Linux/macOS/WSL launcher
+  render.yaml                       only if deploying to Render
+  .env.example                      safe configuration template
+  README.md                         installation and usage
+```
+
+Do not create `python-service/`. Do not keep duplicate scripts such as both `start.sh` and `start-all.sh`.
+
+## 4. Technology choices
+
+- Frontend: React, Vite, Tailwind CSS, TypeScript.
+- Backend: Node.js, Express, TypeScript.
+- Validation: Zod.
+- LLM: OpenRouter through the OpenAI-compatible Node SDK; optionally support Gemini Node SDK.
+- GitHub: Octokit or `fetch`/Axios with GitHub REST API.
+- Git/Docker: Node `child_process` using argument arrays, never user-built shell strings.
+- API test runner: Newman.
+- Background jobs: in-memory jobs for local development; Redis + BullMQ or a database for production.
+- Testing: Vitest/Jest and Supertest.
+
+## 5. Configuration
+
+Create `.env.example`; never commit real API keys or tokens.
+
+```text
+PORT=5000
+FRONTEND_URL=http://localhost:5173
+LLM_PROVIDER=openrouter
+OPENROUTER_API_KEY=
+OPENROUTER_MODEL=
+GEMINI_API_KEY=
+GEMINI_MODEL=
+USE_DOCKER=true
+AUTO_DEPLOY=false
+STORAGE_DIR=./storage
+REDIS_URL=
+DATABASE_URL=
+```
+
+Build these first:
+
+```text
+GET /health
+GET /health/llm
+```
+
+The LLM health endpoint must show readiness and provider/model only; it must never expose a secret.
+
+## 6. Frontend requirements
+
+### Home
+
+- Explain API testing and repository healing.
+- Link clearly to each workflow.
+
+### API Test Studio
+
+- Swagger/OpenAPI URL input and JSON upload.
+- Editable table of generated test cases.
+- Selection/deletion controls.
+- Batch-progress display.
+- Passed/failed endpoint results.
+
+### Healing Agent
+
+- Repository URL, team name, leader name, PAT, and retry-limit fields.
+- Unique AI branch preview.
+- Live status, logs, iteration progress, applied fixes, errors, and PR link.
+- Password-type PAT input; never place the token in browser local storage.
+
+### Documentation
+
+- Explain Docker, PAT permissions, limitations, and why users must review PRs.
+
+Use polling first:
+
+```text
+POST /api/healing/jobs
+GET  /api/healing/jobs/:jobId
+GET  /api/healing/jobs/:jobId/logs?since=<timestamp>
+```
+
+WebSockets/SSE can be added later.
+
+## 7. API Test Studio backend
+
+### Swagger/OpenAPI parsing
+
+- Accept URL or JSON spec.
+- Support OpenAPI `servers` and Swagger `host`, `schemes`, `basePath`.
+- Extract paths, methods, summaries, parameters, bodies, and security requirements.
+- Return helpful errors for invalid specs.
+- Protect the server before fetching arbitrary user-supplied URLs.
+
+### LLM test generation
+
+- Send only necessary endpoint information.
+- Require strict JSON and validate it with Zod.
+- Generate positive and negative tests.
+- Place register/login tests before protected endpoints.
+- Use realistic expected codes: 200/201, 400, 401, 403, 404, 409.
+
+### Postman/Newman
+
+- Build a Postman Collection v2.1.
+- Use variables: `baseUrl`, `authToken`, test credentials, IDs.
+- Capture tokens from login responses when possible.
+- Run Newman with request and total timeouts.
+- Batch large runs, for example 10 requests at once.
+- Return total/passed/failed plus successful and failed endpoint details.
+
+Suggested routes:
+
+```text
+POST /api/testing/generate
+POST /api/testing/collections/:id/run
+GET  /api/testing/collections/:id
+```
+
+## 8. Healing Agent backend
+
+### 8.1 Job lifecycle
+
+1. Validate request data.
+2. Create a `QUEUED` job and return its ID immediately.
+3. Run healing outside the HTTP request lifecycle.
+4. Store timestamped, token-redacted logs.
+5. Update status: `QUEUED`, `RUNNING`, `PASSED`, `PARTIAL`, `FAILED`, or `ERROR`.
+6. Return final timeline, fixes, errors, and PR data.
+
+Use durable queue/database storage in production because in-memory jobs disappear after a restart.
+
+### 8.2 GitHub preflight
+
+- Safely parse HTTPS, SSH, `.git`, and `owner/repo` forms.
+- When PAT exists, validate it with `GET /user`.
+- Read metadata via `GET /repos/{owner}/{repo}`.
+- Discover default branch/private visibility.
+- Clearly report invalid tokens, missing scopes, inaccessible repos, and rate limits.
+- Required permissions:
+  - Fine-grained: Contents Read/Write and Pull Requests Read/Write.
+  - Classic: `repo` scope.
+
+### 8.3 Git preparation
+
+- Create a temporary workspace for every job.
+- Clone with in-memory authenticated URLs only.
+- Create a branch:
+
+```text
+TEAM_LEADER_AI_Fix_<random-7-character-suffix>
+```
+
+- Store base commit SHA for eventual squashing.
+- Never push default branch.
+- Delete temporary workspace at job completion.
+
+### 8.4 Repository analysis
+
+- Detect Node, Python, Go, Java, and Ruby when practical.
+- Detect package files, test framework, test command, ESM/CommonJS mode, and test files.
+- Ignore dependencies and generated output.
+
+### 8.5 Safe test execution
+
+- Prefer Docker for untrusted repositories.
+- Create fresh build context per job.
+- Disable container network access.
+- Apply CPU, memory, and execution-time limits.
+- Capture stdout, stderr, exit code, duration, and invoked command.
+- Use local mode only for controlled development or deployment environments without Docker.
+
+### 8.6 Bug discovery
+
+Combine both sources:
+
+1. **Test failure classification**
+   - Parse output with deterministic patterns first.
+   - Optionally use LLM classification for richer context.
+   - Categories: `DEPENDENCY`, `STRUCTURAL`, `SYNTAX`, `IMPORT`, `TYPE_ERROR`, `LOGIC`, `LINTING`, `INDENTATION`.
+   - Ignore `node_modules`, `site-packages`, framework internals, and generated files.
+
+2. **Static LLM review**
+   - Cap review at roughly 25 source files / 200 KB.
+   - Skip tests, dependencies, lock files, binaries, build output, and docs.
+   - Ask only for real bugs—not style advice or extra features.
+   - Confirm every LLM-reported path exists.
+   - Deduplicate by file, category, and line.
+
+### 8.7 Fix generation
+
+- Send relevant source, failure details, project context, and prior-fix history to the LLM.
+- Require strict output:
+
+```text
+fixed_content
+commit_message
+explanation
+```
+
+- Reject invalid/empty output.
+- Validate syntax before writing.
+- Add language checks where available: `tsc --noEmit`, `node --check`, Python compilation, etc.
+- Fix implementation files before touching tests.
+- Never weaken test expectations only to obtain green tests.
+- Commit each accepted fix on the AI branch.
+
+### 8.8 Verification and stop conditions
+
+- Re-run existing tests after repair attempts.
+- Stop when tests pass.
+- Stop at retry limit.
+- Stop when the same failure repeats for three rounds.
+- Stop after repeated no-progress rounds.
+- With no tests, perform one bounded review/fix pass and label verification as limited.
+
+### 8.9 Final GitHub action
+
+- Do not perform remote actions if no fix was made or no PAT exists.
+- Squash AI commits into one final commit.
+- Push only the unique AI branch.
+- Create PR against default branch.
+- PR body must state fixes, test status, iterations, and remaining failures.
+- A partial-result PR is optional product policy; clearly label it if enabled.
+
+## 9. Security rules
+
+- Treat all cloned repository code as untrusted.
+- Use Docker sandboxing whenever available.
+- Never log, persist, return, or add PATs to PR bodies.
+- Redact tokens in exceptions, Git URLs, command output, and job storage.
+- Validate external input with Zod.
+- Avoid dynamic shell commands; use `spawn`/`execFile` argument arrays.
+- Keep temporary files inside one controlled workspace root.
+- Add authentication, rate limiting, CORS allowlists, and audit logs in production.
+
+## 10. Tests to write
+
+- GitHub URL parsing, PAT redaction, branch naming.
+- API request and LLM output schemas.
+- Swagger parser and Postman collection builder.
+- Newman report parser.
+- Jest/Vitest/Pytest failure-classifier fixtures.
+- Bug deduplication and stop rules.
+- Docker command construction.
+- Mock GitHub PAT validation and PR creation.
+- Offline fixture repositories for full healing flow.
+- Security test proving tokens never occur in jobs/logs/results.
+- Frontend-to-backend E2E test for polling and visible PR result.
+
+## 11. Scripts and deployment
+
+Keep only these helper files:
+
+- `start-all.bat`: Windows launcher.
+- `start.sh`: Linux/macOS/WSL launcher.
+- `docker-compose.yml`: optional full-stack local launch.
+- `render.yaml`: only if deploying with Render.
+
+The scripts start only two applications:
+
+```text
+Frontend: http://localhost:5173
+Backend:  http://localhost:5000
+```
+
+They must not refer to FastAPI, Uvicorn, `python-service`, or port `8000`.
+
+## 12. Recommended build order
+
+1. Create React and Express/TypeScript skeletons.
+2. Add configuration validation, health endpoints, structured logs, and error middleware.
+3. Build frontend shell and API client.
+4. Build OpenAPI parsing and endpoint display.
+5. Add schema-validated LLM test generation.
+6. Build Postman collection creation and Newman execution.
+7. Add background jobs and job polling.
+8. Build GitHub URL/PAT validation, clone, and branch creation.
+9. Build repository analyzer and Docker test runner.
+10. Build deterministic failure classification.
+11. Add static LLM bug hunter.
+12. Add LLM fix generator and language-specific validation.
+13. Add retry, oscillation protection, and final result reporting.
+14. Add squash, push, and pull-request creation.
+15. Add integration/security testing, Docker Compose, and deployment configuration.
+
+## 13. Definition of done
+
+The MVP is ready when it can:
+
+- generate and run API tests from valid OpenAPI data;
+- start, monitor, and persist a healing job;
+- inspect public or private GitHub repositories;
+- find seeded bugs through tests and/or source review;
+- create a syntax-checked proposed fix on a unique branch;
+- show logs, fixes, final status, and PR link in the frontend;
+- create a PR with a valid PAT;
+- never expose PATs;
+- stop safely when a repository cannot be repaired.
